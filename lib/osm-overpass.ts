@@ -9,6 +9,7 @@ import {
 import {
   H3CellRecord,
   computeNeighborSpeedRatios,
+  computeNormalizedAccidentDensities,
   buildCellFeatureVector,
   determineTopRiskFactor,
   predictCalibratedRiskFromFeatures,
@@ -337,9 +338,9 @@ out geom 450;
 
   let infra = getDefaultBudapestInfrastructure();
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 14000);
     const res = await fetch('https://overpass-api.de/api/interpreter', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -347,7 +348,6 @@ out geom 450;
       signal: controller.signal,
       cache: 'no-store',
     });
-    clearTimeout(timeout);
 
     if (res.ok) {
       const data = await res.json();
@@ -426,6 +426,8 @@ out geom 450;
       ...getDefaultBudapestInfrastructure(),
       source: 'OSM Budapest Főúthálózat (Overpass gyorsítótár)',
     };
+  } finally {
+    clearTimeout(timeout);
   }
 
   writeOsmInfrastructure(infra);
@@ -474,7 +476,38 @@ out geom 450;
     if (touched) enrichedCells += 1;
   }
 
+  if (enrichedCells > 0) {
+    const weather = await fetchBudapestWeather();
+    const neighborRatios = computeNeighborSpeedRatios(local.cells);
+    const nowIso = new Date().toISOString();
+    for (const cell of local.cells) {
+      cell.neighbor_speed_ratio = neighborRatios.get(cell.h3_index) ?? cell.neighbor_speed_ratio;
+      const vec = buildCellFeatureVector(cell, weather);
+      cell.risk_score = predictCalibratedRiskFromFeatures(vec);
+      cell.top_risk_factor = determineTopRiskFactor(cell, weather);
+      cell.updated_at = nowIso;
+    }
+    local.cells.sort((a, b) => b.risk_score - a.risk_score);
+  }
+
   writeLocalStore(local);
+
+  if (enrichedCells > 0) {
+    const supabase = getSupabaseClient();
+    if (supabase && isSupabaseConfigured()) {
+      const BATCH_SIZE = 250;
+      for (let i = 0; i < local.cells.length; i += BATCH_SIZE) {
+        try {
+          await supabase
+            .from('h3_grid')
+            .upsert(local.cells.slice(i, i + BATCH_SIZE), { onConflict: 'h3_index' });
+        } catch {
+          // Ignore Supabase batch error
+        }
+      }
+    }
+  }
+
   return { infra, enriched_cells_count: enrichedCells };
 }
 
@@ -556,11 +589,11 @@ export async function expandToFullBudapestPolygonGrid(): Promise<{
   }
 
   const allCells = Array.from(existingMap.values());
-  const maxAcc = Math.max(1, ...allCells.map((c) => c.total_accidents));
+  const densityMap = computeNormalizedAccidentDensities(allCells);
   const neighborRatios = computeNeighborSpeedRatios(allCells);
 
   for (const cell of allCells) {
-    cell.hist_accident_density = Number((cell.total_accidents / maxAcc).toFixed(4));
+    cell.hist_accident_density = densityMap.get(cell.h3_index) ?? 0;
     cell.neighbor_speed_ratio = neighborRatios.get(cell.h3_index) ?? 0.85;
     const vec = buildCellFeatureVector(cell, weather);
     cell.risk_score = predictCalibratedRiskFromFeatures(vec);
@@ -573,10 +606,15 @@ export async function expandToFullBudapestPolygonGrid(): Promise<{
 
   const supabase = getSupabaseClient();
   if (supabase && isSupabaseConfigured()) {
-    try {
-      await supabase.from('h3_grid').upsert(allCells, { onConflict: 'h3_index' });
-    } catch {
-      // Ignore Supabase bulk limit error
+    const BATCH_SIZE = 250;
+    for (let i = 0; i < allCells.length; i += BATCH_SIZE) {
+      try {
+        await supabase
+          .from('h3_grid')
+          .upsert(allCells.slice(i, i + BATCH_SIZE), { onConflict: 'h3_index' });
+      } catch {
+        // Ignore Supabase bulk limit error
+      }
     }
   }
 

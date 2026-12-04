@@ -6,6 +6,7 @@ import {
   H3CellRecord,
   WeatherTelemetry,
   computeNeighborSpeedRatios,
+  computeNormalizedAccidentDensities,
   buildCellFeatureVector,
   determineTopRiskFactor,
   predictCalibratedRiskFromFeatures,
@@ -13,6 +14,7 @@ import {
 
 export interface RawAccidentRecord {
   id?: number;
+  external_id?: string;
   occurred_at: string;
   lat: number;
   lng: number;
@@ -121,18 +123,21 @@ export const BUDAPEST_SEED_HUBS: SeedHub[] = [
 
 const LOCAL_STORE_PATH = path.join(process.cwd(), '.data', 'local_store.json');
 
-// Deterministic pseudo-random helper from h3 string
-function hashH3(h3Index: string): number {
+// Deterministic pseudo-random helper in [0, 1) from h3 string + optional feature salt
+function hashH3(h3Index: string, salt = ''): number {
+  const key = salt ? `${h3Index}:${salt}` : h3Index;
   let h = 2166136261;
-  for (let i = 0; i < h3Index.length; i++) {
-    h ^= h3Index.charCodeAt(i);
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return Math.abs(h) / 2147483647;
+  return (h >>> 0) / 4294967296;
 }
 
 /**
- * Generates the initial ~180 contiguous Resolution-8 H3 hexagons across the 8 Budapest seed hubs.
+ * Generates the contiguous Resolution-8 H3 grid (~450 hexagons) across all 8 Budapest seed hubs.
+ * Every cell is assigned to its NEAREST hub so all 8 hubs receive proper core (dist=0) and ring
+ * profiles instead of earlier hubs shadowing later ones.
  */
 export function generateBudapestSeedGrid(weather?: WeatherTelemetry): H3CellRecord[] {
   const cellMap = new Map<string, H3CellRecord>();
@@ -144,112 +149,139 @@ export function generateBudapestSeedGrid(weather?: WeatherTelemetry): H3CellReco
     source: 'Open-Meteo Budapest',
   };
 
-  for (const hub of BUDAPEST_SEED_HUBS) {
-    const hubCenterCell = h3.latLngToCell(hub.lat, hub.lng, 8);
-    // Use k=5 ring around each of the 8 Budapest seed hubs (~480 contiguous hexagons)
-    // so there is a wide, realistic gradient from high-risk core junctions out to calm residential streets.
-    const disk = h3.gridDisk(hubCenterCell, 5);
+  const hubCenters = BUDAPEST_SEED_HUBS.map((hub) => ({
+    hub,
+    centerCell: h3.latLngToCell(hub.lat, hub.lng, 8),
+  }));
 
-    for (const h3Index of disk) {
-      if (cellMap.has(h3Index)) continue;
-
-      const [center_lat, center_lng] = h3.cellToLatLng(h3Index);
-      const dist = h3.gridDistance(hubCenterCell, h3Index);
-      const rand = hashH3(h3Index);
-
-      const isCore = dist === 0;
-      const isRing1 = dist === 1;
-      const isRing2 = dist === 2;
-
-      const osm_tram_tracks = isCore
-        ? hub.osm_tram_tracks
-        : isRing1 && rand > 0.45
-        ? 1
-        : rand > 0.82
-        ? 1
-        : 0;
-      const osm_intersection_count = Math.max(
-        1,
-        Math.round(hub.osm_intersection_count - dist * 1.4 + (rand * 3 - 1.5))
-      );
-      const free_flow_kmh = hub.free_flow_kmh;
-
-      const baseAccidents = isCore
-        ? Math.round(22 + rand * 20)
-        : isRing1
-        ? Math.round(9 + rand * 12)
-        : isRing2
-        ? Math.round(3 + rand * 7)
-        : Math.round(rand * 4);
-
-      const wet_accidents = Math.min(
-        baseAccidents,
-        Math.round(
-          baseAccidents * (0.18 + (osm_tram_tracks ? 0.18 : 0.04) + rand * 0.12)
-        )
-      );
-
-      const speedFactor = isCore
-        ? 0.42 + rand * 0.22
-        : isRing1
-        ? 0.58 + rand * 0.25
-        : 0.78 + rand * 0.2;
-      const bkk_avg_speed = Number((free_flow_kmh * speedFactor).toFixed(1));
-      const bkk_speed_std = Number(
-        (isCore
-          ? 9.5 + rand * 5.5
-          : isRing1
-          ? 5.5 + rand * 4.5
-          : 2.2 + rand * 3.0
-        ).toFixed(1)
-      );
-      const bkk_vehicle_count = isCore
-        ? Math.round(10 + rand * 14)
-        : isRing1
-        ? Math.round(5 + rand * 8)
-        : Math.round(1 + rand * 5);
-
-      const label =
-        dist === 0
-          ? `${hub.name} (Főcsomópont)`
-          : dist <= 2
-          ? `${hub.name} (${dist}. gyűrű)`
-          : `${hub.name} tágabb zóna`;
-
-      cellMap.set(h3Index, {
-        h3_index: h3Index,
-        resolution: 8,
-        center_lat: Number(center_lat.toFixed(6)),
-        center_lng: Number(center_lng.toFixed(6)),
-        label,
-        free_flow_kmh,
-        osm_tram_tracks,
-        osm_intersection_count,
-        total_accidents: baseAccidents,
-        wet_accidents,
-        hist_accident_density: 0.1, // Normalized in next step
-        hist_wet_accident_ratio: Number(
-          (wet_accidents / Math.max(1, baseAccidents)).toFixed(4)
-        ),
-        risk_score: 0.15,
-        bkk_vehicle_count,
-        bkk_avg_speed,
-        bkk_speed_std,
-        neighbor_speed_ratio: 0.85,
-        top_risk_factor: 'Normál forgalmi alapzaj',
-        updated_at: new Date().toISOString(),
-      });
+  // 1. Collect the union of k=5 disks across all 8 hubs
+  const allIndices = new Set<string>();
+  for (const { centerCell } of hubCenters) {
+    for (const h3Index of h3.gridDisk(centerCell, 5)) {
+      allIndices.add(h3Index);
     }
   }
 
+  // 2. Assign each hexagon to its nearest hub (minimum H3 gridDistance)
+  for (const h3Index of allIndices) {
+    let nearestHub = hubCenters[0].hub;
+    let minDist = Infinity;
+
+    for (const { hub, centerCell } of hubCenters) {
+      let d: number;
+      try {
+        d = h3.gridDistance(centerCell, h3Index);
+      } catch {
+        continue;
+      }
+      if (d < minDist) {
+        minDist = d;
+        nearestHub = hub;
+      }
+    }
+
+    const hub = nearestHub;
+    const dist = Number.isFinite(minDist) ? minDist : 5;
+    const [center_lat, center_lng] = h3.cellToLatLng(h3Index);
+
+    const randTram = hashH3(h3Index, 'tram');
+    const randInter = hashH3(h3Index, 'inter');
+    const randAcc = hashH3(h3Index, 'acc');
+    const randWet = hashH3(h3Index, 'wet');
+    const randSpd = hashH3(h3Index, 'spd');
+    const randStd = hashH3(h3Index, 'std');
+    const randVeh = hashH3(h3Index, 'veh');
+
+    const isCore = dist === 0;
+    const isRing1 = dist === 1;
+    const isRing2 = dist === 2;
+
+    const osm_tram_tracks = isCore
+      ? hub.osm_tram_tracks
+      : isRing1 && randTram > 0.45
+      ? 1
+      : randTram > 0.82
+      ? 1
+      : 0;
+    const osm_intersection_count = Math.max(
+      1,
+      Math.round(hub.osm_intersection_count - dist * 1.4 + (randInter * 3 - 1.5))
+    );
+    const free_flow_kmh = hub.free_flow_kmh;
+
+    const baseAccidents = isCore
+      ? Math.round(26 + randAcc * 14)
+      : isRing1
+      ? Math.round(10 + randAcc * 11)
+      : isRing2
+      ? Math.round(3 + randAcc * 7)
+      : Math.round(randAcc * 4);
+
+    const wet_accidents = Math.min(
+      baseAccidents,
+      Math.round(
+        baseAccidents * (0.18 + (osm_tram_tracks ? 0.16 : 0.04) + randWet * 0.12)
+      )
+    );
+
+    const speedFactor = isCore
+      ? 0.46 + randSpd * 0.20
+      : isRing1
+      ? 0.60 + randSpd * 0.24
+      : 0.78 + randSpd * 0.20;
+    const bkk_avg_speed = Number((free_flow_kmh * speedFactor).toFixed(1));
+    const bkk_speed_std = Number(
+      (isCore
+        ? 8.5 + randStd * 4.5
+        : isRing1
+        ? 5.0 + randStd * 4.0
+        : 2.2 + randStd * 3.0
+      ).toFixed(1)
+    );
+    const bkk_vehicle_count = isCore
+      ? Math.round(10 + randVeh * 12)
+      : isRing1
+      ? Math.round(5 + randVeh * 8)
+      : Math.round(1 + randVeh * 5);
+
+    const label =
+      dist === 0
+        ? `${hub.name} (Főcsomópont)`
+        : dist <= 2
+        ? `${hub.name} (${dist}. gyűrű)`
+        : `${hub.name} tágabb zóna`;
+
+    cellMap.set(h3Index, {
+      h3_index: h3Index,
+      resolution: 8,
+      center_lat: Number(center_lat.toFixed(6)),
+      center_lng: Number(center_lng.toFixed(6)),
+      label,
+      free_flow_kmh,
+      osm_tram_tracks,
+      osm_intersection_count,
+      total_accidents: baseAccidents,
+      wet_accidents,
+      hist_accident_density: 0.1, // Normalized in next step
+      hist_wet_accident_ratio: Number(
+        (wet_accidents / Math.max(1, baseAccidents)).toFixed(4)
+      ),
+      risk_score: 0.15,
+      bkk_vehicle_count,
+      bkk_avg_speed,
+      bkk_speed_std,
+      neighbor_speed_ratio: 0.85,
+      top_risk_factor: 'Normál forgalmi alapzaj',
+      updated_at: new Date().toISOString(),
+    });
+  }
+
   const cells = Array.from(cellMap.values());
-  const maxAccidents = Math.max(1, ...cells.map((c) => c.total_accidents));
+  const densityMap = computeNormalizedAccidentDensities(cells);
   const neighborRatios = computeNeighborSpeedRatios(cells);
 
   for (const cell of cells) {
-    cell.hist_accident_density = Number(
-      (cell.total_accidents / maxAccidents).toFixed(4)
-    );
+    cell.hist_accident_density = densityMap.get(cell.h3_index) ?? 0;
     cell.neighbor_speed_ratio = neighborRatios.get(cell.h3_index) ?? 0.85;
     const features = buildCellFeatureVector(cell, defaultWeather);
     cell.risk_score = predictCalibratedRiskFromFeatures(features);
@@ -271,8 +303,11 @@ export function readLocalStore(): LocalStoreState {
     if (fs.existsSync(LOCAL_STORE_PATH)) {
       const raw = fs.readFileSync(LOCAL_STORE_PATH, 'utf-8');
       const parsed = JSON.parse(raw) as LocalStoreState;
-      // Only reuse cached local store if it already has the expanded >=420 H3 cells
-      if (parsed && Array.isArray(parsed.cells) && parsed.cells.length >= 420) {
+      // Only reuse cached local store if it has the full >=200 H3 cells AND all core hubs properly seeded
+      const coreHubCount = Array.isArray(parsed?.cells)
+        ? parsed.cells.filter((c) => typeof c.label === 'string' && c.label.includes('(Főcsomópont)')).length
+        : 0;
+      if (parsed && Array.isArray(parsed.cells) && parsed.cells.length >= 200 && coreHubCount >= 6) {
         memoryStore = parsed;
         return parsed;
       }
@@ -471,6 +506,7 @@ export async function resetAndSeedGrid(): Promise<{
 }
 
 export interface CsvAccidentInputRow {
+  external_id?: string;
   lat: number;
   lng: number;
   occurred_at?: string;
@@ -483,8 +519,8 @@ export interface CsvAccidentInputRow {
 
 /**
  * Indexes raw CSV coordinate rows (lat, lng) into Uber H3 Resolution 8 (`h3.latLngToCell(lat, lng, 8)`),
- * aggregates accident counts, recalculates `hist_accident_density` and `hist_wet_accident_ratio`,
- * and re-scores all affected hexagons.
+ * aggregates accident counts (with external_id deduplication for live feeds), recalculates
+ * Winsorized `hist_accident_density` and `hist_wet_accident_ratio`, and re-scores all hexagons.
  */
 export async function ingestAccidentsIntoH3Grid(
   rows: CsvAccidentInputRow[]
@@ -501,6 +537,14 @@ export async function ingestAccidentsIntoH3Grid(
     cellMap.set(c.h3_index, { ...c });
   }
 
+  // Track already-ingested external_ids to prevent double-counting recurring live incidents
+  const seenExternalIds = new Set<string>();
+  for (const existingRec of local.raw_accidents) {
+    if (existingRec.external_id) {
+      seenExternalIds.add(existingRec.external_id);
+    }
+  }
+
   const touchedH3 = new Set<string>();
   let newHexagonsCreated = 0;
   const rawRecords: RawAccidentRecord[] = [];
@@ -510,9 +554,18 @@ export async function ingestAccidentsIntoH3Grid(
       typeof row.lat !== 'number' ||
       typeof row.lng !== 'number' ||
       Number.isNaN(row.lat) ||
-      Number.isNaN(row.lng)
+      Number.isNaN(row.lng) ||
+      Math.abs(row.lat) > 90 ||
+      Math.abs(row.lng) > 180
     ) {
       continue;
+    }
+
+    if (row.external_id) {
+      if (seenExternalIds.has(row.external_id)) {
+        continue;
+      }
+      seenExternalIds.add(row.external_id);
     }
 
     const h3Index = h3.latLngToCell(row.lat, row.lng, 8);
@@ -520,13 +573,18 @@ export async function ingestAccidentsIntoH3Grid(
 
     const isWet = Number(row.is_wet_road) === 1 ? 1 : 0;
     const tram =
-      row.osm_tram_tracks !== undefined ? (Number(row.osm_tram_tracks) > 0 ? 1 : 0) : undefined;
+      row.osm_tram_tracks !== undefined && Number.isFinite(Number(row.osm_tram_tracks))
+        ? Number(row.osm_tram_tracks) > 0
+          ? 1
+          : 0
+        : undefined;
     const intersections =
-      row.osm_intersection_count !== undefined
-        ? Math.max(1, Number(row.osm_intersection_count))
+      row.osm_intersection_count !== undefined && Number.isFinite(Number(row.osm_intersection_count))
+        ? Math.max(1, Math.round(Number(row.osm_intersection_count)))
         : undefined;
 
     rawRecords.push({
+      external_id: row.external_id,
       occurred_at: row.occurred_at || new Date().toISOString(),
       lat: row.lat,
       lng: row.lng,
@@ -544,7 +602,15 @@ export async function ingestAccidentsIntoH3Grid(
       existing.wet_accidents += isWet;
       if (tram !== undefined) existing.osm_tram_tracks = tram;
       if (intersections !== undefined) existing.osm_intersection_count = intersections;
-      if (row.label) existing.label = row.label;
+      // Preserve canonical Budapest hub labels (Főcsomópont / gyűrű / zóna); only update generic labels
+      if (
+        row.label &&
+        !existing.label.includes('(Főcsomópont)') &&
+        !existing.label.includes('gyűrű)') &&
+        !existing.label.includes('tágabb zóna')
+      ) {
+        existing.label = row.label;
+      }
       existing.updated_at = new Date().toISOString();
     } else {
       newHexagonsCreated += 1;
@@ -574,13 +640,11 @@ export async function ingestAccidentsIntoH3Grid(
   }
 
   const allCells = Array.from(cellMap.values());
-  const maxAccidents = Math.max(1, ...allCells.map((c) => c.total_accidents));
+  const densityMap = computeNormalizedAccidentDensities(allCells);
   const neighborRatios = computeNeighborSpeedRatios(allCells);
 
   for (const cell of allCells) {
-    cell.hist_accident_density = Number(
-      (cell.total_accidents / maxAccidents).toFixed(4)
-    );
+    cell.hist_accident_density = densityMap.get(cell.h3_index) ?? 0;
     cell.hist_wet_accident_ratio = Number(
       (cell.wet_accidents / Math.max(1, cell.total_accidents)).toFixed(4)
     );
@@ -603,7 +667,8 @@ export async function ingestAccidentsIntoH3Grid(
   if (supabase && isSupabaseConfigured()) {
     try {
       if (rawRecords.length > 0) {
-        await supabase.from('raw_accidents').insert(rawRecords);
+        const supabaseRecords = rawRecords.map(({ external_id: _ext, ...rest }) => rest);
+        await supabase.from('raw_accidents').insert(supabaseRecords);
       }
       await supabase.from('h3_grid').upsert(allCells, { onConflict: 'h3_index' });
       storage_mode = 'supabase';

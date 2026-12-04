@@ -5,6 +5,9 @@ import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
 import { invalidateOnnxSessionCache } from '@/lib/onnx-inference';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const MAX_ONNX_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
 
 export async function POST(req: NextRequest) {
   try {
@@ -18,8 +21,29 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (!file.name.toLowerCase().endsWith('.onnx')) {
+      return NextResponse.json(
+        { ok: false, error: 'Csak .onnx kiterjesztésű modell fájl tölthető fel.' },
+        { status: 400 }
+      );
+    }
+
     const arrayBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
+
+    if (buffer.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'A feltöltött .onnx fájl üres.' },
+        { status: 400 }
+      );
+    }
+
+    if (buffer.length > MAX_ONNX_SIZE_BYTES) {
+      return NextResponse.json(
+        { ok: false, error: 'A modell fájl mérete meghaladja a 50 MB limitet.' },
+        { status: 413 }
+      );
+    }
 
     let savedLocal = false;
     const modelDir = path.join(process.cwd(), 'public', 'models');
@@ -49,6 +73,17 @@ export async function POST(req: NextRequest) {
       } catch {
         savedSupabase = false;
       }
+    }
+
+    if (!savedLocal && !savedSupabase) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            'Nem sikerült menteni az ONNX modellt sem helyileg (read-only fájlrendszer), sem a Supabase Storage-ba. Konfiguráld a SUPABASE_URL és SUPABASE_SERVICE_ROLE_KEY változókat.',
+        },
+        { status: 500 }
+      );
     }
 
     // Force ONNX singleton session reload on next prediction run

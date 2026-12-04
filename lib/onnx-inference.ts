@@ -6,7 +6,6 @@ import {
   H3CellRecord,
   WeatherTelemetry,
   buildBatchFeatureMatrix,
-  buildCellFeatureVector,
   predictCalibratedRiskFromFeatures,
 } from './feature-engineering';
 
@@ -74,7 +73,11 @@ async function getOrLoadOnnxSession(): Promise<{
   try {
     if (fs.existsSync(LOCAL_MODEL_PATH)) {
       const stat = fs.statSync(LOCAL_MODEL_PATH);
-      if (cachedSession && stat.mtimeMs !== cachedModelMtimeMs && cachedSessionSource === 'onnx-local') {
+      if (
+        cachedSession &&
+        stat.mtimeMs !== cachedModelMtimeMs &&
+        cachedSessionSource.startsWith('onnx-lightgbm')
+      ) {
         cachedSession = null;
       }
     }
@@ -171,7 +174,7 @@ export async function runRiskInferenceBatch(
         if (rawData.length === N * 2) {
           for (let i = 0; i < N; i++) {
             const rawP1 = Number(rawData[i * 2 + 1]);
-            const vec = buildCellFeatureVector(cells[i], weather, timestamp);
+            const vec = featureMatrix.subarray(i * 14, (i + 1) * 14);
             const calP1 = predictCalibratedRiskFromFeatures(vec);
             // Anchor output to calibrated spatial probability (75% calibrated + 25% ONNX tree)
             // so synthetic LightGBM tree splits never push normal zones above 80%
@@ -184,7 +187,7 @@ export async function runRiskInferenceBatch(
         } else if (rawData.length === N) {
           for (let i = 0; i < N; i++) {
             const rawP1 = Number(rawData[i]);
-            const vec = buildCellFeatureVector(cells[i], weather, timestamp);
+            const vec = featureMatrix.subarray(i * 14, (i + 1) * 14);
             const calP1 = predictCalibratedRiskFromFeatures(vec);
             const blended = Number.isFinite(rawP1) ? rawP1 * 0.25 + calP1 * 0.75 : calP1;
             probabilities.push(
@@ -199,10 +202,11 @@ export async function runRiskInferenceBatch(
     }
   }
 
-  const fallbackProbs = cells.map((cell) => {
-    const vec = buildCellFeatureVector(cell, weather, timestamp);
-    return predictCalibratedRiskFromFeatures(vec);
-  });
+  const fallbackProbs: number[] = [];
+  for (let i = 0; i < N; i++) {
+    const vec = featureMatrix.subarray(i * 14, (i + 1) * 14);
+    fallbackProbs.push(predictCalibratedRiskFromFeatures(vec));
+  }
 
   return {
     probabilities: fallbackProbs,

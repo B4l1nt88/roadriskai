@@ -98,12 +98,19 @@ export default function AdminPortalPage() {
     URL.revokeObjectURL(url);
   };
 
+  const parseJsonSafe = async (res: Response) => {
+    return res.json().catch(() => ({
+      ok: false,
+      error: `Szerver hiba (HTTP ${res.status})`,
+    }));
+  };
+
   const handleResetGrid = async () => {
     setIsResettingGrid(true);
     setStatusMessage(null);
     try {
       const res = await fetch('/api/admin/init-grid', { method: 'POST' });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (data.ok) {
         setRecentlyUpdatedH3(new Set());
         setStatusMessage({
@@ -137,7 +144,7 @@ export default function AdminPortalPage() {
         method: 'POST',
         body: formData,
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (data.ok) {
         const touched = new Set<string>(
           (data.updated_cells || []).map((c: H3CellRecord) => c.h3_index)
@@ -187,7 +194,7 @@ export default function AdminPortalPage() {
           tomtomApiKey: tomtomApiKeyInput.trim() || undefined,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (Array.isArray(data.reports)) {
         setSyncReports(data.reports);
       }
@@ -229,7 +236,7 @@ export default function AdminPortalPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (data.ok) {
         setStatusMessage({ type: 'success', text: data.message });
         await loadDashboardData();
@@ -252,6 +259,7 @@ export default function AdminPortalPage() {
 
   const handleUploadOnnxModel = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setIsUploadingModel(true);
     setStatusMessage(null);
@@ -262,7 +270,7 @@ export default function AdminPortalPage() {
         method: 'POST',
         body: formData,
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (data.ok) {
         setStatusMessage({ type: 'success', text: data.message });
         await loadDashboardData();
@@ -284,7 +292,7 @@ export default function AdminPortalPage() {
     setStatusMessage(null);
     try {
       const res = await fetch('/api/cron/predict', { method: 'POST' });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (data.ok) {
         setStatusMessage({
           type: 'success',
@@ -535,6 +543,7 @@ export default function AdminPortalPage() {
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
+                  e.target.value = '';
                   if (f) uploadCsvFile(f);
                 }}
               />
@@ -631,7 +640,7 @@ export default function AdminPortalPage() {
                   <div className="flex justify-between text-slate-400">
                     <span>Időjárás:</span>
                     <span className="font-mono text-sky-400">
-                      {runs[0].temp_c}°C • {runs[0].precip_mm} mm • {runs[0].wind_kmh} km/h
+                      {runs[0].temp_c?.toFixed(1)}°C • {runs[0].precip_mm?.toFixed(1)} mm • {runs[0].wind_kmh?.toFixed(1)} km/h
                     </span>
                   </div>
                   <div className="flex justify-between text-slate-400">
@@ -663,7 +672,9 @@ export default function AdminPortalPage() {
         <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3">
           <h3 className="text-sm font-bold text-white flex items-center gap-2">
             <Clock className="w-4 h-4 text-sky-400" />
-            <span>Legutóbbi Predikciós Futások Naplója (`prediction_runs`)</span>
+            <span>
+              Legutóbbi Predikciós Futások Naplója (<code className="text-sky-300">prediction_runs</code>)
+            </span>
           </h3>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">

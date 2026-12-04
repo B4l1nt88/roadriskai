@@ -1,6 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 /**
+ * Constant-time UTF-8 string equality check (Edge Runtime safe).
+ */
+function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/**
  * Checks HTTP Basic Auth header against ADMIN_USER (default: "admin") and ADMIN_PASSWORD.
  */
 function verifyBasicAuth(req: NextRequest, expectedPassword: string): boolean {
@@ -19,7 +34,10 @@ function verifyBasicAuth(req: NextRequest, expectedPassword: string): boolean {
     const pass = decoded.slice(colonIdx + 1);
     const expectedUser = process.env.ADMIN_USER || 'admin';
 
-    return user === expectedUser && pass === expectedPassword;
+    return (
+      constantTimeEqual(user, expectedUser) &&
+      constantTimeEqual(pass, expectedPassword)
+    );
   } catch {
     return false;
   }
@@ -43,7 +61,7 @@ function verifyCronAccess(req: NextRequest): boolean {
   const authHeader = req.headers.get('authorization') || '';
 
   // 1. Check Bearer CRON_SECRET (used by Vercel Cron & GitHub Actions)
-  if (cronSecret && authHeader === `Bearer ${cronSecret}`) {
+  if (cronSecret && constantTimeEqual(authHeader, `Bearer ${cronSecret}`)) {
     return true;
   }
 
@@ -76,7 +94,7 @@ export function middleware(req: NextRequest) {
         return new NextResponse('Hitelesítés szükséges az Admin Portál eléréséhez.', {
           status: 401,
           headers: {
-            'WWW-Authenticate': 'Basic realm="Budapest H3 Risk Admin Portal", charset="UTF-8"',
+            'WWW-Authenticate': 'Basic realm="RoadRiskAI Admin Portal", charset="UTF-8"',
           },
         });
       }

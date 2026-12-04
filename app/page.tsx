@@ -23,11 +23,20 @@ export default function HomePage() {
   const [weather, setWeather] = useState<WeatherTelemetry | null>(null);
   const [infrastructure, setInfrastructure] =
     useState<BudapestOsmInfrastructure | null>(null);
-  const [selectedCell, setSelectedCell] = useState<H3CellRecord | null>(null);
-  const [extruded3D, setExtruded3D] = useState<boolean>(true);
+  const [selectedCellId, setSelectedCellId] = useState<string | null>(null);
+  const [extruded3D, setExtruded3D] = useState<boolean>(false);
   const [minRiskFilter, setMinRiskFilter] = useState<number>(0);
   const [isPredicting, setIsPredicting] = useState<boolean>(false);
   const [storageMode, setStorageMode] = useState<string>('local-fallback');
+
+  const selectedCell = useMemo(
+    () => (selectedCellId ? cells.find((c) => c.h3_index === selectedCellId) ?? null : null),
+    [cells, selectedCellId]
+  );
+
+  const handleSelectCell = useCallback((cell: H3CellRecord | null) => {
+    setSelectedCellId(cell ? cell.h3_index : null);
+  }, []);
 
   const fetchCells = useCallback(async () => {
     try {
@@ -54,10 +63,13 @@ export default function HomePage() {
     setIsPredicting(true);
     try {
       const res = await fetch('/api/cron/predict', { method: 'POST' });
-      const data = await res.json();
-      if (data.ok) {
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data?.ok) {
         await fetchCells();
       }
+    } catch {
+      // Keep current state on network error
     } finally {
       setIsPredicting(false);
     }
@@ -75,7 +87,7 @@ export default function HomePage() {
           cells={filteredCells}
           infrastructure={infrastructure}
           selectedCell={selectedCell}
-          onSelectCell={setSelectedCell}
+          onSelectCell={handleSelectCell}
           extruded3D={extruded3D}
           onToggle3D={() => setExtruded3D((prev) => !prev)}
         />
@@ -86,7 +98,7 @@ export default function HomePage() {
         allCellsCount={cells.length}
         weather={weather}
         selectedCell={selectedCell}
-        onSelectCell={setSelectedCell}
+        onSelectCell={handleSelectCell}
         minRiskFilter={minRiskFilter}
         onChangeMinRiskFilter={setMinRiskFilter}
         onRefreshPredict={handleRunPrediction}

@@ -152,7 +152,10 @@ export async function fetchTomTomBudapestIncidents(
       fields
     )}&language=hu-HU&timeValidityFilter=present`;
 
-    const res = await fetch(url, { cache: 'no-store' });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+    clearTimeout(timeout);
     if (!res.ok) {
       const errText = await res.text();
       return {
@@ -211,8 +214,12 @@ export async function fetchTomTomBudapestIncidents(
 
       // Weight actual accidents (iconCategory === 1) higher by inserting 2 records
       const repeat = iconCategory === 1 ? 2 : 1;
+      const baseId = String(
+        props.id || `${iconCategory}_${lat.toFixed(4)}_${lng.toFixed(4)}_${props.startTime || ''}`
+      );
       for (let r = 0; r < repeat; r++) {
         rows.push({
+          external_id: `tomtom:${baseId}:${r}`,
           lat,
           lng,
           occurred_at: props.startTime || new Date().toISOString(),
@@ -264,11 +271,16 @@ export async function fetchBkkGtfsRtAccidentAlerts(): Promise<IncidentFetchRepor
   const details: string[] = [];
 
   try {
-    // 2A. Decode BKK Alerts.pb for accident / baleset / pótlóbusz disruptions
+    // Decode BKK Alerts.pb for genuine accident / baleset / road-closure disruptions
+    // (Note: slow buses from VehiclePositions.pb are handled as traffic telemetry in /api/cron/predict,
+    // NOT as historical accident counts.)
     const alertUrl = `https://go.bkk.hu/api/query/v1/ws/gtfs-rt/full/Alerts.pb?key=${encodeURIComponent(
       bkkKey
     )}`;
-    const res = await fetch(alertUrl, { cache: 'no-store' });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(alertUrl, { signal: controller.signal, cache: 'no-store' });
+    clearTimeout(timeout);
     if (res.ok) {
       const buf = await res.arrayBuffer();
       const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(
@@ -294,7 +306,9 @@ export async function fetchBkkGtfsRtAccidentAlerts(): Promise<IncidentFetchRepor
           combined.includes('terelés') ||
           alert.cause === 6; // ACCIDENT in GTFS-RT spec
 
-        if (!isAccidentOrDisruption && combined.length === 0) continue;
+        if (!isAccidentOrDisruption) continue;
+
+        const alertId = String(entity.id || headerText.slice(0, 48) || 'alert');
 
         // Match against known Budapest junctions
         let matched = false;
@@ -302,8 +316,9 @@ export async function fetchBkkGtfsRtAccidentAlerts(): Promise<IncidentFetchRepor
           if (junc.keywords.some((kw) => combined.includes(kw))) {
             matched = true;
             rows.push({
-              lat: junc.lat + (Math.random() - 0.5) * 0.0015,
-              lng: junc.lng + (Math.random() - 0.5) * 0.0015,
+              external_id: `bkk:${alertId}:${junc.label}`,
+              lat: junc.lat,
+              lng: junc.lng,
               occurred_at: new Date().toISOString(),
               is_wet_road: isWet,
               severity: combined.includes('baleset') ? 'serious' : 'light',
@@ -317,12 +332,17 @@ export async function fetchBkkGtfsRtAccidentAlerts(): Promise<IncidentFetchRepor
           }
         }
 
-        // If an accident alert didn't match a named hub keyword, assign to a primary tram corridor hub
+        // If an accident alert didn't match a named hub keyword, assign deterministically by alertId
         if (!matched && combined.includes('baleset')) {
-          const hub = BUDAPEST_SEED_HUBS[rows.length % BUDAPEST_SEED_HUBS.length];
+          let hash = 0;
+          for (let i = 0; i < alertId.length; i++) {
+            hash = (hash * 31 + alertId.charCodeAt(i)) >>> 0;
+          }
+          const hub = BUDAPEST_SEED_HUBS[hash % BUDAPEST_SEED_HUBS.length];
           rows.push({
-            lat: hub.lat + (Math.random() - 0.5) * 0.002,
-            lng: hub.lng + (Math.random() - 0.5) * 0.002,
+            external_id: `bkk:${alertId}:${hub.name}`,
+            lat: hub.lat,
+            lng: hub.lng,
             occurred_at: new Date().toISOString(),
             is_wet_road: isWet,
             severity: 'serious',
@@ -336,55 +356,12 @@ export async function fetchBkkGtfsRtAccidentAlerts(): Promise<IncidentFetchRepor
         }
       }
     }
-
-    // 2B. Also inspect VehiclePositions.pb for stalled/congested clusters (speed < 1.5 m/s in central Budapest)
-    const vpUrl = `https://go.bkk.hu/api/query/v1/ws/gtfs-rt/full/VehiclePositions.pb?key=${encodeURIComponent(
-      bkkKey
-    )}`;
-    const vpRes = await fetch(vpUrl, { cache: 'no-store' });
-    if (vpRes.ok) {
-      const vpBuf = await vpRes.arrayBuffer();
-      const vpFeed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(
-        new Uint8Array(vpBuf)
-      );
-
-      let stalledSampled = 0;
-      for (const entity of vpFeed.entity) {
-        if (stalledSampled >= 18) break;
-        const pos = entity.vehicle?.position;
-        if (
-          !pos ||
-          typeof pos.latitude !== 'number' ||
-          typeof pos.longitude !== 'number'
-        ) {
-          continue;
-        }
-        const speedMs = typeof pos.speed === 'number' ? pos.speed : 5.0;
-        // Very slow moving / congested transit vehicles
-        if (speedMs > 0.1 && speedMs <= 1.8) {
-          stalledSampled += 1;
-          rows.push({
-            lat: pos.latitude,
-            lng: pos.longitude,
-            occurred_at: new Date().toISOString(),
-            is_wet_road: isWet,
-            severity: 'light',
-            label: `BKK Torlódási pont (${entity.vehicle?.vehicle?.label || 'Jármű'})`,
-          });
-        }
-      }
-      if (stalledSampled > 0) {
-        details.push(
-          `${stalledSampled} élő BKK FUTÁR torlódási / lelassult jármű pozíció beolvasva.`
-        );
-      }
-    }
   } catch (err: unknown) {
     details.push(err instanceof Error ? err.message : 'BKK GTFS-RT lekérdezési hiba');
   }
 
   return {
-    source: 'BKK FUTÁR GTFS-RT (Alerts.pb + VehiclePositions.pb)',
+    source: 'BKK FUTÁR GTFS-RT (Alerts.pb)',
     fetched_count: rows.length,
     rows,
     details,

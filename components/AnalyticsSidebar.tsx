@@ -152,17 +152,17 @@ export default function AnalyticsSidebar({
                 </div>
                 <div className="flex items-baseline gap-2">
                   <span className="text-lg font-bold text-white">
-                    {weather ? `${weather.temp_c.toFixed(1)}°C` : '11.5°C'}
+                    {weather ? `${weather.temp_c.toFixed(1)}°C` : '--°C'}
                   </span>
                   <span className="text-xs text-sky-400 flex items-center gap-1">
                     <CloudRain className="w-3 h-3" />
-                    {weather ? `${weather.precip_mm.toFixed(1)} mm` : '0.0 mm'}
+                    {weather ? `${weather.precip_mm.toFixed(1)} mm` : '-- mm'}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-1">
                   <Wind className="w-3 h-3 text-slate-500" />
                   <span>
-                    Szél: {weather ? `${weather.wind_speed_kmh.toFixed(1)} km/h` : '12 km/h'}
+                    Szél: {weather ? `${weather.wind_speed_kmh.toFixed(1)} km/h` : '-- km/h'}
                   </span>
                 </div>
               </div>
@@ -349,7 +349,9 @@ export default function AnalyticsSidebar({
                               ? 'bg-red-500/20 text-red-400 border border-red-500/30'
                               : cell.risk_score >= 0.45
                               ? 'bg-orange-500/20 text-orange-400 border border-orange-500/30'
-                              : 'bg-yellow-500/20 text-yellow-300 border border-yellow-500/30'
+                              : cell.risk_score >= 0.25
+                              ? 'bg-yellow-500/20 text-yellow-300 border border-yellow-500/30'
+                              : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
                           }`}
                         >
                           {pct}%
@@ -428,7 +430,9 @@ export default function AnalyticsSidebar({
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                  <span>2. A 14 Bemeneti Jellemző (`Float32Array[14]`)</span>
+                  <span>
+                    2. A 14 Bemeneti Jellemző (<code className="text-sky-300">Float32Array[14]</code>)
+                  </span>
                 </h3>
                 <span className="text-[10px] font-mono text-slate-400">Monoton korlátok</span>
               </div>
@@ -445,7 +449,7 @@ export default function AnalyticsSidebar({
                           <span className="font-mono font-bold text-sky-400 text-[11px]">
                             {f.name}
                           </span>
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                             {f.group}
                           </span>
                         </div>

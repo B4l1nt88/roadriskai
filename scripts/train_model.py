@@ -100,27 +100,26 @@ def generate_synthetic_budapest_dataset(n_samples: int = 8000, seed: int = 42) -
     neighbor_speed_ratio = (bkk_speed_ratio * 0.75 + rng.normal(0.80, 0.12, n_samples) * 0.25).clip(0.15, 1.2).astype(np.float32)
     bkk_delay_avg = ((1.0 - np.minimum(1.0, bkk_speed_ratio)) * 300.0 + rng.exponential(20.0, n_samples)).clip(0.0, 1800.0).astype(np.float32)
 
-    # Ground-truth calibrated log-odds respecting monotone relationships
-    icing_boost = np.where((temp_c <= 2.0) & (precip_mm > 0.0), 0.95, 0.0)
-    wet_tram_boost = np.where((precip_mm > 0.5) & (osm_tram_tracks == 1.0), 0.55, 0.0)
+    # Ground-truth calibrated log-odds aligned with lib/feature-engineering.ts
+    icing_boost = np.where((temp_c <= 2.0) & (precip_mm > 0.0), 0.85, 0.0)
+    wet_interaction = np.where(precip_mm > 0.2, 0.55 * hist_wet_accident_ratio, 0.12 * hist_wet_accident_ratio)
 
     logit = (
-        -2.55
+        -4.05
         - 0.30 * hour_cos
-        + 0.15 * hour_sin
+        + 0.12 * hour_sin
         - 0.25 * is_weekend
-        - 1.85 * (bkk_speed_ratio - 0.80)
-        + 0.085 * bkk_speed_std
-        - 0.90 * (neighbor_speed_ratio - 0.80)
-        + 0.0016 * bkk_delay_avg
-        + 0.12 * precip_mm
+        - 1.45 * (bkk_speed_ratio - 0.85)
+        + 0.055 * bkk_speed_std
+        - 0.75 * (neighbor_speed_ratio - 0.85)
+        + 0.0014 * bkk_delay_avg
+        + 0.14 * precip_mm
         + 0.010 * wind_speed_kmh
         + icing_boost
-        + wet_tram_boost
-        + 0.38 * osm_tram_tracks
-        + 0.065 * osm_intersection_count
-        + 2.35 * hist_accident_density
-        + 0.55 * hist_wet_accident_ratio
+        + 0.30 * osm_tram_tracks
+        + 0.045 * osm_intersection_count
+        + 1.85 * hist_accident_density
+        + wet_interaction
     )
 
     probs = 1.0 / (1.0 + np.exp(-logit))

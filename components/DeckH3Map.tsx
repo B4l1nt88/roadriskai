@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import MapComponent, { NavigationControl, useControl } from 'react-map-gl/maplibre';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import * as h3 from 'h3-js';
@@ -111,11 +111,24 @@ export default function DeckH3Map({
   const [showTramNetwork, setShowTramNetwork] = useState<boolean>(true);
   const [showIntersections, setShowIntersections] = useState<boolean>(true);
 
+  const containerRef = useRef<HTMLDivElement>(null);
+
   const [hoverInfo, setHoverInfo] = useState<{
     x: number;
     y: number;
     object: H3CellRecord;
   } | null>(null);
+
+  // Center map smoothly when a cell is selected (e.g., from Top 10 sidebar list)
+  useEffect(() => {
+    if (!selectedCell) return;
+    setViewState((prev) => ({
+      ...prev,
+      longitude: selectedCell.center_lng,
+      latitude: selectedCell.center_lat,
+      zoom: Math.max(prev.zoom, 13.2),
+    }));
+  }, [selectedCell?.h3_index]);
 
   const handleToggleExtrusion = useCallback(() => {
     const next3D = !extruded3D;
@@ -303,80 +316,57 @@ export default function DeckH3Map({
             if (info.object) {
               const cell = info.object as H3CellRecord;
               onSelectCell(cell);
-              setViewState((prev) => ({
-                ...prev,
-                longitude: cell.center_lng,
-                latitude: cell.center_lat,
-                zoom: Math.max(prev.zoom, 13.2),
-              }));
+            }
+          },
+        })
+      );
+    } else {
+      activeLayers.push(
+        new PolygonLayer<(typeof cellsWithBoundaries)[number]>({
+          id: 'budapest-h3-interactive-polygon-layer',
+          data: cellsWithBoundaries,
+          pickable: true,
+          stroked: Boolean(selectedCell),
+          filled: true,
+          wireframe: false,
+          extruded: false,
+          getPolygon: (d) => d.polygon,
+          getFillColor: (d) => {
+            const isSel = selectedCell?.h3_index === d.h3_index;
+            // In Heatmap mode: invisible fill unless selected, so hover/click works seamlessly over the heatmap
+            return isSel ? [255, 255, 255, 45] : [0, 0, 0, 1];
+          },
+          getLineColor: (d) => {
+            const isSel = selectedCell?.h3_index === d.h3_index;
+            return isSel ? [255, 255, 255, 235] : [0, 0, 0, 0];
+          },
+          lineWidthMinPixels: 1,
+          getElevation: () => 0,
+          elevationScale: 1,
+          updateTriggers: {
+            getFillColor: [selectedCell?.h3_index, cellsWithBoundaries],
+            getLineColor: [selectedCell?.h3_index],
+          },
+          onHover: (info: PickingInfo) => {
+            if (info.object) {
+              setHoverInfo({
+                x: info.x,
+                y: info.y,
+                object: info.object as H3CellRecord,
+              });
+            } else {
+              setHoverInfo(null);
+            }
+          },
+          onClick: (info: PickingInfo) => {
+            if (info.object) {
+              const cell = info.object as H3CellRecord;
+              onSelectCell(cell);
             }
           },
         })
       );
     }
-
-    activeLayers.push(
-      new PolygonLayer<(typeof cellsWithBoundaries)[number]>({
-        id: 'budapest-h3-interactive-polygon-layer',
-        data: cellsWithBoundaries,
-        pickable: true,
-        stroked: showHexagons || Boolean(selectedCell),
-        filled: true,
-        wireframe: effectiveExtruded,
-        extruded: effectiveExtruded,
-        getPolygon: (d) => d.polygon,
-        getFillColor: (d) => {
-          const isSel = selectedCell?.h3_index === d.h3_index;
-          if (!showHexagons) {
-            // In Heatmap mode: invisible fill unless selected, so hover/click works seamlessly over the heatmap
-            return isSel ? [255, 255, 255, 45] : [0, 0, 0, 1];
-          }
-          return riskToRgba(d.risk_score, isSel, hexOpacity);
-        },
-        getLineColor: (d) => {
-          const isSel = selectedCell?.h3_index === d.h3_index;
-          if (isSel) return [255, 255, 255, 235];
-          return showHexagons ? [148, 163, 184, 80] : [0, 0, 0, 0];
-        },
-        lineWidthMinPixels: 1,
-        getElevation: (d) =>
-          effectiveExtruded ? Math.max(18, d.risk_score * 650) : 0,
-        elevationScale: 1,
-        updateTriggers: {
-          getFillColor: [
-            showHexagons,
-            hexOpacity,
-            selectedCell?.h3_index,
-            cellsWithBoundaries,
-          ],
-          getLineColor: [showHexagons, selectedCell?.h3_index],
-          getElevation: [effectiveExtruded, cellsWithBoundaries],
-        },
-        onHover: (info: PickingInfo) => {
-          if (info.object) {
-            setHoverInfo({
-              x: info.x,
-              y: info.y,
-              object: info.object as H3CellRecord,
-            });
-          } else {
-            setHoverInfo(null);
-          }
-        },
-        onClick: (info: PickingInfo) => {
-          if (info.object) {
-            const cell = info.object as H3CellRecord;
-            onSelectCell(cell);
-            setViewState((prev) => ({
-              ...prev,
-              longitude: cell.center_lng,
-              latitude: cell.center_lat,
-              zoom: Math.max(prev.zoom, 13.2),
-            }));
-          }
-        },
-      })
-    );
 
     // 3. OSM Road Network LineStrings colored by BKK speed / H3 risk
     if (showRoadNetwork && infrastructure?.roads?.length) {
@@ -528,7 +518,10 @@ export default function DeckH3Map({
   ]);
 
   return (
-    <div className="relative w-full h-full bg-[#090d16] overflow-hidden select-none">
+    <div
+      ref={containerRef}
+      className="relative w-full h-full bg-[#090d16] overflow-hidden select-none"
+    >
       <MapComponent
         {...viewState}
         onMove={(evt: { viewState: typeof viewState }) =>
@@ -646,41 +639,43 @@ export default function DeckH3Map({
         </div>
 
         {/* Compact Sliders for Heatmap Radius & Hexagon Opacity */}
-        <div className="flex flex-wrap items-center gap-4 bg-slate-900/85 border border-slate-800/90 backdrop-blur-md px-3.5 py-2 rounded-xl text-[11px] text-slate-300 shadow-lg w-fit">
-          {showHeatmap && (
-            <div className="flex items-center gap-2">
-              <span className="text-rose-300 font-medium">Heatmap összemosás:</span>
-              <input
-                type="range"
-                min={50}
-                max={180}
-                step={5}
-                value={heatmapRadius}
-                onChange={(e) => setHeatmapRadius(parseInt(e.target.value, 10))}
-                className="w-24 accent-rose-500 cursor-pointer h-1 bg-slate-700 rounded-lg"
-              />
-              <span className="font-mono text-slate-400">{heatmapRadius}px</span>
-            </div>
-          )}
+        {(showHeatmap || showHexagons) && (
+          <div className="flex flex-wrap items-center gap-4 bg-slate-900/85 border border-slate-800/90 backdrop-blur-md px-3.5 py-2 rounded-xl text-[11px] text-slate-300 shadow-lg w-fit">
+            {showHeatmap && (
+              <div className="flex items-center gap-2">
+                <span className="text-rose-300 font-medium">Heatmap összemosás:</span>
+                <input
+                  type="range"
+                  min={50}
+                  max={180}
+                  step={5}
+                  value={heatmapRadius}
+                  onChange={(e) => setHeatmapRadius(parseInt(e.target.value, 10))}
+                  className="w-24 accent-rose-500 cursor-pointer h-1 bg-slate-700 rounded-lg"
+                />
+                <span className="font-mono text-slate-400">{heatmapRadius}px</span>
+              </div>
+            )}
 
-          {showHexagons && (
-            <div className="flex items-center gap-2">
-              <span className="text-indigo-300 font-medium">Hexagon áttetszőség:</span>
-              <input
-                type="range"
-                min={0.12}
-                max={0.85}
-                step={0.05}
-                value={hexOpacity}
-                onChange={(e) => setHexOpacity(parseFloat(e.target.value))}
-                className="w-20 accent-indigo-500 cursor-pointer h-1 bg-slate-700 rounded-lg"
-              />
-              <span className="font-mono text-slate-400">
-                {Math.round(hexOpacity * 100)}%
-              </span>
-            </div>
-          )}
-        </div>
+            {showHexagons && (
+              <div className="flex items-center gap-2">
+                <span className="text-indigo-300 font-medium">Hexagon áttetszőség:</span>
+                <input
+                  type="range"
+                  min={0.12}
+                  max={0.85}
+                  step={0.05}
+                  value={hexOpacity}
+                  onChange={(e) => setHexOpacity(parseFloat(e.target.value))}
+                  className="w-20 accent-indigo-500 cursor-pointer h-1 bg-slate-700 rounded-lg"
+                />
+                <span className="font-mono text-slate-400">
+                  {Math.round(hexOpacity * 100)}%
+                </span>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Bottom-Left Risk & Infrastructure Legend */}
@@ -726,13 +721,20 @@ export default function DeckH3Map({
         <div
           className="pointer-events-none absolute z-20 w-72 bg-slate-950/95 border border-slate-700/90 rounded-xl p-3.5 shadow-2xl text-xs backdrop-blur-md"
           style={{
-            left: Math.min(
-              hoverInfo.x + 14,
-              typeof window !== 'undefined'
-                ? window.innerWidth - 300
-                : hoverInfo.x + 14
+            left: Math.max(
+              12,
+              Math.min(
+                hoverInfo.x + 14,
+                (containerRef.current?.clientWidth ?? 800) - 300
+              )
             ),
-            top: Math.max(hoverInfo.y - 20, 12),
+            top: Math.max(
+              12,
+              Math.min(
+                hoverInfo.y - 20,
+                (containerRef.current?.clientHeight ?? 600) - 210
+              )
+            ),
           }}
         >
           <div className="flex items-center justify-between border-b border-slate-800 pb-2 mb-2">

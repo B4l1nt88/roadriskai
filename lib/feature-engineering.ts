@@ -86,6 +86,28 @@ export function computeNeighborSpeedRatios(cells: H3CellRecord[]): Map<string, n
 }
 
 /**
+ * Computes robust Winsorized (P99) normalized accident densities in [0, 1] so a single
+ * outlier cell cannot crush the density scale for all other Budapest hubs, while preserving
+ * differentiation among the top junctions.
+ */
+export function computeNormalizedAccidentDensities(cells: H3CellRecord[]): Map<string, number> {
+  const densityMap = new Map<string, number>();
+  if (cells.length === 0) return densityMap;
+
+  const counts = cells.map((c) => Math.max(0, c.total_accidents || 0)).sort((a, b) => a - b);
+  const p99Index = Math.min(counts.length - 1, Math.floor((counts.length - 1) * 0.99));
+  const refScale = Math.max(35, counts[p99Index] || 35);
+
+  for (const c of cells) {
+    const acc = Math.max(0, c.total_accidents || 0);
+    const density = Math.min(1.0, acc / refScale);
+    densityMap.set(c.h3_index, Number(density.toFixed(4)));
+  }
+
+  return densityMap;
+}
+
+/**
  * Builds the exact 14-feature Float32Array vector for a single H3 cell.
  */
 export function buildCellFeatureVector(
@@ -101,8 +123,9 @@ export function buildCellFeatureVector(
   const is_weekend = day === 0 || day === 6 ? 1.0 : 0.0;
 
   const freeFlow = Math.max(10.0, cell.free_flow_kmh || 50.0);
-  const bkk_speed_ratio = Math.min(1.2, Math.max(0.0, (cell.bkk_avg_speed || 42.0) / freeFlow));
-  const bkk_speed_std = Math.min(50.0, Math.max(0.0, cell.bkk_speed_std || 3.5));
+  const avgSpeed = cell.bkk_avg_speed ?? 42.0;
+  const bkk_speed_ratio = Math.min(1.2, Math.max(0.0, avgSpeed / freeFlow));
+  const bkk_speed_std = Math.min(50.0, Math.max(0.0, cell.bkk_speed_std ?? 3.5));
   const neighbor_speed_ratio = Math.min(
     1.2,
     Math.max(0.0, cell.neighbor_speed_ratio ?? bkk_speed_ratio)
@@ -112,16 +135,16 @@ export function buildCellFeatureVector(
     Math.max(0.0, (1.0 - Math.min(1.0, bkk_speed_ratio)) * 300.0)
   );
 
-  const precip_mm = Math.min(50.0, Math.max(0.0, weather.precip_mm || 0.0));
-  const wind_speed_kmh = Math.min(120.0, Math.max(0.0, weather.wind_speed_kmh || 0.0));
+  const precip_mm = Math.min(50.0, Math.max(0.0, weather.precip_mm ?? 0.0));
+  const wind_speed_kmh = Math.min(120.0, Math.max(0.0, weather.wind_speed_kmh ?? 0.0));
   const temp_c = Math.min(45.0, Math.max(-25.0, weather.temp_c ?? 12.0));
 
   const osm_tram_tracks = cell.osm_tram_tracks ? 1.0 : 0.0;
-  const osm_intersection_count = Math.min(50.0, Math.max(0.0, cell.osm_intersection_count || 4));
-  const hist_accident_density = Math.min(1.0, Math.max(0.0, cell.hist_accident_density || 0.05));
+  const osm_intersection_count = Math.min(50.0, Math.max(0.0, cell.osm_intersection_count ?? 4));
+  const hist_accident_density = Math.min(1.0, Math.max(0.0, cell.hist_accident_density ?? 0.05));
   const hist_wet_accident_ratio = Math.min(
     1.0,
-    Math.max(0.0, cell.hist_wet_accident_ratio || 0.1)
+    Math.max(0.0, cell.hist_wet_accident_ratio ?? 0.1)
   );
 
   return new Float32Array([
@@ -166,7 +189,7 @@ export function determineTopRiskFactor(
   weather: WeatherTelemetry
 ): string {
   const freeFlow = Math.max(10.0, cell.free_flow_kmh || 50.0);
-  const bkk_speed_ratio = Math.min(1.2, Math.max(0.0, (cell.bkk_avg_speed || 42.0) / freeFlow));
+  const bkk_speed_ratio = Math.min(1.2, Math.max(0.0, (cell.bkk_avg_speed ?? 42.0) / freeFlow));
 
   if (weather.temp_c <= 2.0 && weather.precip_mm > 0) {
     return 'Jegesedés / ónos eső veszély';
@@ -211,25 +234,25 @@ export function predictCalibratedRiskFromFeatures(features: Float32Array): numbe
   const rushHourBoost = -0.3 * hour_cos + 0.12 * hour_sin - 0.25 * is_weekend;
 
   const congestionTerm =
-    -1.65 * (bkk_speed_ratio - 0.85) +
-    0.075 * bkk_speed_std +
-    -0.85 * (neighbor_speed_ratio - 0.85) +
-    0.0015 * bkk_delay_avg;
+    -1.45 * (bkk_speed_ratio - 0.85) +
+    0.055 * bkk_speed_std +
+    -0.75 * (neighbor_speed_ratio - 0.85) +
+    0.0014 * bkk_delay_avg;
 
   const icingInteraction = temp_c <= 2.0 && precip_mm > 0 ? 0.85 : 0.0;
   const weatherTerm =
     0.14 * precip_mm + 0.01 * wind_speed_kmh + icingInteraction;
 
-  const wetInteraction = precip_mm > 0.2 ? 0.6 * hist_wet_accident_ratio : 0.12 * hist_wet_accident_ratio;
+  const wetInteraction = precip_mm > 0.2 ? 0.55 * hist_wet_accident_ratio : 0.12 * hist_wet_accident_ratio;
   const infraHistoryTerm =
-    0.35 * osm_tram_tracks +
-    0.055 * osm_intersection_count +
-    2.35 * hist_accident_density +
+    0.30 * osm_tram_tracks +
+    0.045 * osm_intersection_count +
+    1.85 * hist_accident_density +
     wetInteraction;
 
-  // Lower baseline intercept (-3.45) so quiet residential/outer streets sit in a realistic 6%–18% green range,
-  // while major intersections / shockwaves / wet tram corridors reach 45%–82%.
-  const logit = -3.45 + rushHourBoost + congestionTerm + weatherTerm + infraHistoryTerm;
+  // Calibrated baseline intercept (-4.05) so quiet residential/outer streets sit in 4%–14% green range,
+  // ring corridors sit in 18%–40% amber range, and major hubs span 48%–68% (rising to 75%–85% in rain/icing).
+  const logit = -4.05 + rushHourBoost + congestionTerm + weatherTerm + infraHistoryTerm;
   const prob = 1.0 / (1.0 + Math.exp(-logit));
 
   return Number(Math.min(0.95, Math.max(0.02, prob)).toFixed(4));

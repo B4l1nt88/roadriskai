@@ -10,6 +10,7 @@ import {
 import {
   H3CellRecord,
   computeNeighborSpeedRatios,
+  computeNormalizedAccidentDensities,
   determineTopRiskFactor,
 } from '@/lib/feature-engineering';
 import { runRiskInferenceBatch } from '@/lib/onnx-inference';
@@ -153,7 +154,7 @@ async function executePredictionCycle(forceRun = false) {
       cached: true,
       run: local.prediction_runs[0],
       weather: local.weather,
-      bkk_gtfs_rt_live: true,
+      bkk_gtfs_rt_live: local.prediction_runs[0].model_source.includes('BKK-GTFS-RT'),
       storage_mode: 'rate-limited-cache',
       cells_updated: local.cells.length,
       top_risk_cell: local.cells[0] || null,
@@ -181,28 +182,57 @@ async function executePredictionCycle(forceRun = false) {
   // 1. Decode BKK GTFS-RT VehiclePositions.pb or fall back to realistic spatio-temporal telemetry
   const { cellTelemetry, liveFeedUsed } = await fetchLiveBkkGtfsRtTelemetry();
 
-  // 1B. If TOMTOM_API_KEY is configured, also pull live TomTom Traffic Incidents v5 and increment cell accidents
+  // 1B. If TOMTOM_API_KEY is configured, pull live TomTom Traffic Incidents v5 with external_id deduplication
+  // so ongoing incidents are counted once rather than accumulating unboundedly on every cron cycle.
   let tomtomIncidentsCount = 0;
   if (process.env.TOMTOM_API_KEY) {
     try {
       const ttReport = await fetchTomTomBudapestIncidents();
       if (ttReport.rows.length > 0) {
-        tomtomIncidentsCount = ttReport.rows.length;
+        const seenIds = new Set(
+          local.raw_accidents.map((r) => r.external_id).filter((id): id is string => Boolean(id))
+        );
         const cellByIdx = new Map(cells.map((c) => [c.h3_index, c]));
+        let newlyIngested = 0;
+
         for (const r of ttReport.rows) {
+          if (r.external_id && seenIds.has(r.external_id)) {
+            continue;
+          }
           const idx = h3.latLngToCell(r.lat, r.lng, 8);
           const targetCell = cellByIdx.get(idx);
           if (targetCell) {
             targetCell.total_accidents += 1;
             if (r.is_wet_road) targetCell.wet_accidents += 1;
+            newlyIngested += 1;
+            if (r.external_id) {
+              seenIds.add(r.external_id);
+              local.raw_accidents.unshift({
+                external_id: r.external_id,
+                occurred_at: r.occurred_at || now.toISOString(),
+                lat: r.lat,
+                lng: r.lng,
+                h3_index: idx,
+                is_wet_road: r.is_wet_road ? 1 : 0,
+                severity: r.severity || 'light',
+                osm_tram_tracks: targetCell.osm_tram_tracks,
+                osm_intersection_count: targetCell.osm_intersection_count,
+                created_at: now.toISOString(),
+              });
+            }
           }
         }
-        const maxAcc = Math.max(1, ...cells.map((c) => c.total_accidents));
-        for (const c of cells) {
-          c.hist_accident_density = Number((c.total_accidents / maxAcc).toFixed(4));
-          c.hist_wet_accident_ratio = Number(
-            (c.wet_accidents / Math.max(1, c.total_accidents)).toFixed(4)
-          );
+
+        tomtomIncidentsCount = ttReport.rows.length;
+        if (newlyIngested > 0) {
+          local.raw_accidents = local.raw_accidents.slice(0, 2000);
+          const densityMap = computeNormalizedAccidentDensities(cells);
+          for (const c of cells) {
+            c.hist_accident_density = densityMap.get(c.h3_index) ?? 0;
+            c.hist_wet_accident_ratio = Number(
+              (c.wet_accidents / Math.max(1, c.total_accidents)).toFixed(4)
+            );
+          }
         }
       }
     } catch {
@@ -226,10 +256,11 @@ async function executePredictionCycle(forceRun = false) {
       cell.bkk_speed_std = std;
       cell.bkk_vehicle_count = liveCell.vehicleCount;
     } else {
-      const jitter = (Math.sin(startTime + cell.center_lat * 1000) + 1) * 0.5;
-      const congestionFactor = isRushHour ? 0.68 : 0.88;
+      const jitter = (Math.sin(startTime / 60000 + cell.center_lat * 1000 + cell.center_lng * 700) + 1) * 0.5;
+      const hubLoadPenalty = Math.min(0.18, (cell.hist_accident_density || 0) * 0.16);
+      const congestionFactor = (isRushHour ? 0.72 : 0.90) - hubLoadPenalty;
       const targetSpeed =
-        cell.free_flow_kmh * congestionFactor * rainSlowdown * (0.85 + jitter * 0.25);
+        cell.free_flow_kmh * congestionFactor * rainSlowdown * (0.88 + jitter * 0.20);
 
       cell.bkk_avg_speed = Number(
         Math.max(8.0, Math.min(cell.free_flow_kmh * 1.1, targetSpeed)).toFixed(1)
@@ -238,10 +269,11 @@ async function executePredictionCycle(forceRun = false) {
         Math.max(
           2.0,
           Math.min(
-            25.0,
-            (isRushHour ? 8.5 : 4.5) +
-              (weather.precip_mm > 0 ? 3.2 : 0) +
-              (jitter * 5.0 - 2.0)
+            18.0,
+            (isRushHour ? 7.0 : 3.8) +
+              (cell.hist_accident_density || 0) * 3.5 +
+              (weather.precip_mm > 0 ? 2.5 : 0) +
+              (jitter * 4.0 - 1.5)
           )
         ).toFixed(1)
       );
@@ -346,7 +378,7 @@ export async function GET() {
 
 export async function POST() {
   try {
-    const res = await executePredictionCycle();
+    const res = await executePredictionCycle(true);
     return NextResponse.json(res);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unknown error';

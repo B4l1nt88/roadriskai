@@ -2,6 +2,29 @@ import { NextRequest, NextResponse } from 'next/server';
 import Papa from 'papaparse';
 import { ingestAccidentsIntoH3Grid, CsvAccidentInputRow } from '@/lib/h3-store';
 
+function parseOptionalInt(val: string | undefined): number | undefined {
+  if (val === undefined || val.trim() === '') return undefined;
+  const parsed = parseInt(val, 10);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+function parseCsvRows(csvText: string): CsvAccidentInputRow[] {
+  const parsed = Papa.parse<Record<string, string>>(csvText, {
+    header: true,
+    skipEmptyLines: true,
+  });
+  return parsed.data.map((r) => ({
+    lat: parseFloat(r.lat || r.latitude || r.LAT || ''),
+    lng: parseFloat(r.lng || r.lon || r.longitude || r.LNG || ''),
+    occurred_at: r.occurred_at || r.date || r.timestamp,
+    is_wet_road: parseInt(r.is_wet_road || r.wet || '0', 10) || 0,
+    severity: r.severity || 'light',
+    osm_tram_tracks: parseOptionalInt(r.osm_tram_tracks),
+    osm_intersection_count: parseOptionalInt(r.osm_intersection_count),
+    label: r.label || r.location,
+  }));
+}
+
 export async function POST(req: NextRequest) {
   try {
     const contentType = req.headers.get('content-type') || '';
@@ -12,24 +35,7 @@ export async function POST(req: NextRequest) {
       if (Array.isArray(body.rows)) {
         rowsToIngest = body.rows;
       } else if (typeof body.csv === 'string') {
-        const parsed = Papa.parse<Record<string, string>>(body.csv, {
-          header: true,
-          skipEmptyLines: true,
-        });
-        rowsToIngest = parsed.data.map((r) => ({
-          lat: parseFloat(r.lat || r.latitude || r.LAT || ''),
-          lng: parseFloat(r.lng || r.lon || r.longitude || r.LNG || ''),
-          occurred_at: r.occurred_at || r.date || r.timestamp,
-          is_wet_road: parseInt(r.is_wet_road || r.wet || '0', 10) || 0,
-          severity: r.severity || 'light',
-          osm_tram_tracks:
-            r.osm_tram_tracks !== undefined ? parseInt(r.osm_tram_tracks, 10) : undefined,
-          osm_intersection_count:
-            r.osm_intersection_count !== undefined
-              ? parseInt(r.osm_intersection_count, 10)
-              : undefined,
-          label: r.label || r.location,
-        }));
+        rowsToIngest = parseCsvRows(body.csv);
       }
     } else if (contentType.includes('multipart/form-data')) {
       const formData = await req.formData();
@@ -41,37 +47,10 @@ export async function POST(req: NextRequest) {
         );
       }
       const text = await file.text();
-      const parsed = Papa.parse<Record<string, string>>(text, {
-        header: true,
-        skipEmptyLines: true,
-      });
-      rowsToIngest = parsed.data.map((r) => ({
-        lat: parseFloat(r.lat || r.latitude || r.LAT || ''),
-        lng: parseFloat(r.lng || r.lon || r.longitude || r.LNG || ''),
-        occurred_at: r.occurred_at || r.date || r.timestamp,
-        is_wet_road: parseInt(r.is_wet_road || r.wet || '0', 10) || 0,
-        severity: r.severity || 'light',
-        osm_tram_tracks:
-          r.osm_tram_tracks !== undefined ? parseInt(r.osm_tram_tracks, 10) : undefined,
-        osm_intersection_count:
-          r.osm_intersection_count !== undefined
-            ? parseInt(r.osm_intersection_count, 10)
-            : undefined,
-        label: r.label || r.location,
-      }));
+      rowsToIngest = parseCsvRows(text);
     } else {
       const text = await req.text();
-      const parsed = Papa.parse<Record<string, string>>(text, {
-        header: true,
-        skipEmptyLines: true,
-      });
-      rowsToIngest = parsed.data.map((r) => ({
-        lat: parseFloat(r.lat || r.latitude || r.LAT || ''),
-        lng: parseFloat(r.lng || r.lon || r.longitude || r.LNG || ''),
-        occurred_at: r.occurred_at || r.date || r.timestamp,
-        is_wet_road: parseInt(r.is_wet_road || r.wet || '0', 10) || 0,
-        severity: r.severity || 'light',
-      }));
+      rowsToIngest = parseCsvRows(text);
     }
 
     const validRows = rowsToIngest.filter(
